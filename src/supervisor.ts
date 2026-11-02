@@ -91,6 +91,9 @@ type Stalled = {
   quietMs?: number
 }
 
+/** Why nudging stopped. `tool` is a user/model pause; the rest are automatic. */
+export type PauseReason = "interrupt" | "no-progress" | "disabled" | "manual"
+
 type SessionState = {
   sessionID: string
   parentID?: string
@@ -119,7 +122,7 @@ type SessionState = {
   lastNudgedHash?: string
   nextEligibleAt: number
   paused: boolean
-  pauseReason?: "interrupt" | "no-progress" | "disabled"
+  pauseReason?: PauseReason
   /** Timestamp of this instance's ownership claim (see claims below). */
   claimedAt: number
 }
@@ -329,16 +332,49 @@ export class Supervisor {
   setEnabled(sessionID: string, enabled: boolean): void {
     const st = this.registry.get(sessionID)
     if (!st) return
-    if (enabled) {
-      st.paused = false
-      st.pauseReason = undefined
-      this.scheduleEvaluate(sessionID, this.deps.options.settleMs)
-    } else {
+    this.applyPaused(st, !enabled, "disabled")
+  }
+
+  /**
+   * Pause or resume supervision for a session (the `todo_pause` tool). A
+   * `tool` pause is sticky until it is explicitly resumed (or the session gets
+   * a real user message); interrupt/no-progress pauses also clear when the list
+   * changes. Returns the resulting state, or `undefined` when the session is
+   * unknown or out of scope.
+   */
+  async setPaused(
+    sessionID: string,
+    paused: boolean,
+    reason: PauseReason = "manual",
+  ): Promise<{ paused: boolean; reason: string | null } | undefined> {
+    if (this.disposed) return undefined
+    let st = this.registry.get(sessionID)
+    if (!st) {
+      const ref = await this.deps.getSession(sessionID)
+      if (!ref || !this.inScope(ref.projectID)) return undefined
+      st = this.registerSession(sessionID, ref)
+    }
+    this.applyPaused(st, paused, reason)
+    return { paused: st.paused, reason: st.pauseReason ?? null }
+  }
+
+  /**
+   * Single place that flips the pause flag: clears/arms the evaluation timer
+   * and emits `updated`, so the composer strip and panel show the new status
+   * immediately (including after an escape/interrupt).
+   */
+  private applyPaused(st: SessionState, paused: boolean, reason?: PauseReason): void {
+    if (paused) {
       st.paused = true
-      st.pauseReason = "disabled"
+      st.pauseReason = reason ?? "manual"
       if (st.evaluateTimer) clearTimeout(st.evaluateTimer)
       st.evaluateTimer = undefined
+    } else {
+      st.paused = false
+      st.pauseReason = undefined
+      this.scheduleEvaluate(st.sessionID, this.deps.options.settleMs)
     }
+    this.deps.emitRpcEvent?.("updated", { sessionID: st.sessionID })
   }
 
   /** Read-only view used by RPC `list` (aspect 11). */
@@ -511,10 +547,10 @@ export class Supervisor {
       return
     }
     st.noProgress = 0
-    if (st.paused && st.pauseReason !== "disabled") {
+    if (st.paused && (st.pauseReason === "interrupt" || st.pauseReason === "no-progress")) {
       this.log(`resume ${sessionID}: list changed — supervision re-enabled (was ${st.pauseReason})`)
-      st.paused = false
-      st.pauseReason = undefined
+      this.applyPaused(st, false)
+      return
     }
     this.scheduleEvaluate(sessionID, this.deps.options.settleMs)
   }
@@ -666,9 +702,11 @@ export class Supervisor {
         const st = this.registry.get(sessionID)
         if (!st) return
         this.endTurn(st)
-        if (options.pauseOnInterrupt) {
-          st.paused = true
-          st.pauseReason = "interrupt"
+        // Escape / the stop button is `reason: "user"`. A shutdown, a superseded
+        // execution or inactivity are runtime housekeeping and must not pause.
+        const reason = str(data.reason)
+        if (options.pauseOnInterrupt && (reason === undefined || reason === "user")) {
+          this.applyPaused(st, true, "interrupt")
           this.log(`pause ${sessionID}: execution interrupted — waiting for user input`)
         }
         this.scheduleEvaluate(sessionID, options.settleMs)
@@ -858,8 +896,10 @@ export class Supervisor {
           item?.["type"] === "synthetic" || metadata?.["source"] === "todo-supervisor"
         if (synthetic) return
         // Real user input resumes a paused session and resets the backstop.
-        st.paused = false
-        st.pauseReason = undefined
+        if (st.paused) {
+          this.log(`resume ${sessionID}: real user input (was ${st.pauseReason ?? "paused"})`)
+          this.applyPaused(st, false)
+        }
         st.noProgress = 0
         this.scheduleEvaluate(sessionID, options.settleMs)
         return
@@ -1222,11 +1262,10 @@ export class Supervisor {
     if (hash === st.lastNudgedHash) {
       st.noProgress += 1
       if (st.noProgress >= this.deps.options.maxNoProgressNudges) {
-        st.paused = true
-        st.pauseReason = "no-progress"
         this.log(
           `pause ${sessionID}: ${st.noProgress} nudges with no list change — backing off until the list changes`,
         )
+        this.applyPaused(st, true, "no-progress")
         return
       }
     } else {

@@ -66,6 +66,10 @@ export default Plugin.define({
         supervisor.notifyTodosChanged(sessionID)
         rpcEmit("updated", { sessionID })
       },
+      onSetPaused(sessionID, paused) {
+        // `setPaused` emits `updated` itself, so the chip/panel refresh at once.
+        return supervisor.setPaused(sessionID, paused)
+      },
     }, options, { markdown, directory: ctx.location.directory })
 
     // Context injection (§5.5, aspect 10): a system block on every model request.

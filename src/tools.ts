@@ -5,9 +5,16 @@ import { effectiveFiles, MarkdownCache, renderFileSection, resolveMarkdownPath }
 import { effectiveAllowMultipleActive, type Options } from "./options"
 import { nextId, normalizeId, openItems, type TodoItem, type TodoPriority, type TodoStore, type TodoStatus } from "./storage"
 
+export type SupervisionState = { paused: boolean; reason?: string | null }
+
 export interface ToolHooks {
   /** Fired after a successful `todo_write` (supervisor reset, RPC notify, …). */
   onTodosChanged?(sessionID: string): void
+  /**
+   * Pause/resume supervision (`todo_pause`). Returns the resulting state, or
+   * `undefined` when the session is not supervised (unknown / out of scope).
+   */
+  onSetPaused?(sessionID: string, paused: boolean): Promise<SupervisionState | undefined> | SupervisionState | undefined
   /** Logger: storage failures are recorded and returned as tool errors. */
   log?(...args: unknown[]): void
 }
@@ -162,6 +169,19 @@ const SETTINGS_INPUT = {
       type: ["boolean", "null"],
       description: "true/false to override for this session, null to clear the override (config default applies).",
     },
+  },
+  additionalProperties: false,
+} as const
+
+const PAUSE_DESCRIPTION =
+  "Pause or resume the todo supervisor for this session. While paused it sends no automatic nudges " +
+  "(the todo list and the other todo tools keep working). Call with no arguments, or `paused: true`, to pause; " +
+  "call with `paused: false` to resume. The paused state is shown in the UI; a real user message also resumes it."
+
+const PAUSE_INPUT = {
+  type: "object",
+  properties: {
+    paused: { type: "boolean", description: "true (default) pauses supervision; false resumes it." },
   },
   additionalProperties: false,
 } as const
@@ -460,6 +480,45 @@ export function makeTodoSettings(store: TodoStore, hooks: ToolHooks, options: Ac
   }
 }
 
+export function makeTodoPause(hooks: ToolHooks = {}) {
+  return {
+    name: "todo_pause",
+    description: PAUSE_DESCRIPTION,
+    input: PAUSE_INPUT,
+    options: { codemode: true as const },
+    async execute(input: { paused?: boolean } | undefined, context: ToolContextLike) {
+      try {
+        const paused = typeof input?.paused === "boolean" ? input.paused : true
+        const state = await hooks.onSetPaused?.(context.sessionID, paused)
+        if (!state) {
+          return {
+            content: [
+              {
+                type: "text" as const,
+                text: "todo_pause: supervision is not active for this session (nothing to pause or resume).",
+              },
+            ],
+            metadata: { paused: null },
+          }
+        }
+        const label = state.paused
+          ? `Supervision paused${state.reason ? ` (${state.reason})` : ""}. No automatic nudges until it is resumed.`
+          : "Supervision resumed. Idle sessions will be nudged again while items remain open."
+        return {
+          content: [{ type: "text" as const, text: label }],
+          metadata: { paused: state.paused, reason: state.reason ?? null },
+        }
+      } catch (err) {
+        hooks.log?.(`todo_pause failed (${context.sessionID}): ${String(err)}`)
+        return {
+          content: [{ type: "text" as const, text: `todo_pause failed: ${String(err)}` }],
+          metadata: { error: String(err) },
+        }
+      }
+    },
+  }
+}
+
 export function makeTodoSubscribe(store: TodoStore, hooks: ToolHooks, directory: string) {
   return {
     name: "todo_subscribe",
@@ -549,6 +608,7 @@ export async function registerTools(
     editor.add(makeTodoAdd(store, hooks, options))
     editor.add(makeTodoRemove(store, hooks))
     editor.add(makeTodoSettings(store, hooks, options))
+    editor.add(makeTodoPause(hooks))
     editor.add(makeTodoSubscribe(store, hooks, markdownDeps.directory))
     editor.add(makeTodoUnsubscribe(store, hooks, markdownDeps.directory))
   })

@@ -189,6 +189,7 @@ export default Plugin.define({
         const total = () => items().length + files().reduce((sum, file) => sum + (file.items?.length ?? 0), 0)
         const open = () => countOpen(items()) + files().reduce((sum, file) => sum + countOpen(file.items ?? []), 0)
         const paused = () => snap()?.supervisor?.paused === true
+        const pauseReason = () => snap()?.supervisor?.pauseReason
         const label = () => {
           if (!snap()) return "📋 …"
           if (total() === 0) return "📋 no todos"
@@ -200,7 +201,7 @@ export default Plugin.define({
             "/" +
             total() +
             " open" +
-            (paused() ? " · ⏸" : "")
+            (paused() ? ` · ⏸ paused${pauseReason() ? ` (${pauseReason()})` : ""}` : "")
           )
         }
         return (

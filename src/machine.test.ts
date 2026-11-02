@@ -534,6 +534,42 @@ describe("guardrails & lifecycle (aspect 9)", () => {
     expect(h.calls.length).toBe(1)
   })
 
+  test("todo_pause pauses with the tool reason, survives list changes, and resumes explicitly", async () => {
+    const h = makeHarness()
+    seed(h, "s1", [item("one")])
+
+    const paused = await h.sup.setPaused("s1", true)
+    expect(paused).toEqual({ paused: true, reason: "manual" })
+    expect(h.sup.getState("s1")?.paused).toBe(true)
+    expect(h.rpcEvents.some((event) => event.name === "updated" && event.payload["sessionID"] === "s1")).toBe(true)
+
+    // A manual pause is sticky: rewriting the list must not silently resume it.
+    h.sup.notifyTodosChanged("s1")
+    await sleep(80)
+    expect(h.sup.getState("s1")?.paused).toBe(true)
+    expect(h.calls.length).toBe(0)
+
+    const resumed = await h.sup.setPaused("s1", false)
+    expect(resumed).toEqual({ paused: false, reason: null })
+    await idle(h)
+    await sleep(80)
+    expect(h.calls.length).toBe(1)
+  })
+
+  test("escape (a user interrupt) pauses and notifies the UI; other interrupt reasons do not", async () => {
+    const h = makeHarness()
+    seed(h, "s1", [item("one")])
+    await dispatch(h, "session.execution.interrupted", { sessionID: "s1", reason: "user" })
+    expect(h.sup.getState("s1")?.paused).toBe(true)
+    expect(h.sup.getState("s1")?.pauseReason).toBe("interrupt")
+    expect(h.rpcEvents.some((event) => event.name === "updated" && event.payload["sessionID"] === "s1")).toBe(true)
+
+    const shutdown = makeHarness()
+    seed(shutdown, "s1", [item("one")])
+    await dispatch(shutdown, "session.execution.interrupted", { sessionID: "s1", reason: "shutdown" })
+    expect(shutdown.sup.getState("s1")?.paused).toBe(false)
+  })
+
   test("interrupt pauses; a real user prompt resumes; synthetic inbox items do not", async () => {
     const h = makeHarness()
     seed(h, "s1", [item("one")])

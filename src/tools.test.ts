@@ -8,6 +8,7 @@ import { MarkdownCache } from "./markdown"
 import {
   makeContextInjector,
   makeTodoAdd,
+  makeTodoPause,
   makeTodoRead,
   makeTodoRemove,
   makeTodoSettings,
@@ -222,6 +223,37 @@ describe("todo_settings and multiple active items", () => {
     expect((await read.execute({}, { sessionID: "s1" })).content[0]?.text).toContain(
       "multiple in_progress items: allowed (session override)",
     )
+  })
+})
+
+describe("todo_pause", () => {
+  test("pauses by default and resumes explicitly", async () => {
+    const calls: Array<[string, boolean]> = []
+    const tool = makeTodoPause({
+      onSetPaused: (sessionID, paused) => {
+        calls.push([sessionID, paused])
+        return { paused, reason: paused ? "manual" : null }
+      },
+    })
+
+    const paused = await tool.execute({}, { sessionID: "s1" })
+    expect(paused.content[0]?.text).toContain("Supervision paused (manual)")
+    expect((paused.metadata as { paused?: boolean }).paused).toBe(true)
+
+    const resumed = await tool.execute({ paused: false }, { sessionID: "s1" })
+    expect(resumed.content[0]?.text).toContain("Supervision resumed")
+    expect((resumed.metadata as { paused?: boolean }).paused).toBe(false)
+    expect(calls).toEqual([
+      ["s1", true],
+      ["s1", false],
+    ])
+  })
+
+  test("reports a session that is not supervised", async () => {
+    const tool = makeTodoPause({ onSetPaused: () => undefined })
+    const result = await tool.execute({}, { sessionID: "s1" })
+    expect(result.content[0]?.text).toContain("not active for this session")
+    expect((result.metadata as { paused?: boolean | null }).paused).toBeNull()
   })
 })
 
